@@ -29,6 +29,7 @@ import { meanDamageVs, saveMultiplier, areaTargets } from "./evaluate.js";
 import { outcomeWorth, hasFresh, concentrationCost, heldElsewhere } from "./effects.js";
 import { castChanceOf } from "./casting.js";
 import { goadPitch, goadLuck } from "./goad.js";
+import { opposedOf, opposedSpec, opposedMean, opposedDistribution } from "./opposed.js";
 
 /** How a control action is decided: "save", "check", "attack", "auto" or "goad" (a playstyle's taunt). */
 export function rollKind(action) {
@@ -96,14 +97,19 @@ export function degreeShift(run, caster, target, action) {
 
 /**
  * The roll that decides a control action against t: {kind, mod, dc, advantage, dice}, or {kind: "auto"}.
- * The simulation rolls it; behavior weighs its distribution.
+ * The simulation rolls it; behavior weighs its distribution. Against the other's roll (API 43, behavior/opposed.js:
+ * a check the rules have t oppose, a save against u's roll), `opposed` ({mod, faces, ties}), its DC on average.
  */
 export function controlRoll(run, u, t, action, attacksMade = 0) {
   const kind = rollKind(action);
   if ( kind === "auto" ) return { kind };
   if ( kind === "save" ) {
     const save = saveRoll(run, t, action.save.type, { magical: isMagical(action), from: u, action });
-    return { kind, mod: save.mod, dc: Number(action.save.dc) || 10, advantage: netAdvantage(save.advantage, Number(action.save.advantage) || 0), dice: save.dice, rollKind: "save", roller: t };
+    const opposed = opposedSpec(action.save.opposed);
+    return {
+      kind, mod: save.mod, dc: opposed ? opposedMean(opposed, { save: true }) : Number(action.save.dc) || 10, advantage: netAdvantage(save.advantage, Number(action.save.advantage) || 0),
+      dice: save.dice, rollKind: "save", roller: t, ...(opposed ? { opposed } : {})
+    };
   }
   if ( kind === "goad" ) {
     // A playstyle's taunt: its talking, as any pitch (behavior/goad.js), and then its luck check.
@@ -114,10 +120,12 @@ export function controlRoll(run, u, t, action, attacksMade = 0) {
   if ( kind === "check" ) {
     const check = checkRoll(run, u, action.check.mod, t, { purpose: "control", action });
     const map = action.check.attack ? (run.prep.rules.attackPenalty?.(action, attacksMade, { attacker: u, target: t }) ?? 0) : 0;
-    const dc = defenseDc(run, t, action.check.against ?? "will", u);
+    // (Against t's own roll, where the rules have it oppose: DCC's grapple. Its DC on average till it's rolled.)
+    const opposed = opposedOf(run, t, action.check.against ?? "will", u, action);
+    const dc = opposed ? opposedMean(opposed) : defenseDc(run, t, action.check.against ?? "will", u);
     const mod = check.mod + map;
     const lift = boostBonus(run.prep.rules, u, t, mod, dc, { advantage: check.advantage, dice: check.dice, kind: "check" });
-    return { kind, mod: mod + lift, dc, advantage: check.advantage, dice: check.dice, rollKind: "check", faces: action.check.faces, roller: u };
+    return { kind, mod: mod + lift, dc, advantage: check.advantage, dice: check.dice, rollKind: "check", faces: action.check.faces, roller: u, ...(opposed ? { opposed } : {}) };
   }
   const roll = attackRoll(run, u, t, action, attacksMade);
   const opts = attackOptions(roll);
@@ -130,7 +138,10 @@ export function controlRoll(run, u, t, action, attacksMade = 0) {
 export function controlDistribution(run, u, t, action, attacksMade = 0) {
   const roll = controlRoll(run, u, t, action, attacksMade);
   if ( roll.kind === "auto" ) return [0, 0, 1, 0];
-  let dist = [...degreeDistribution(run.prep.rules, roll.mod, roll.dc, { advantage: roll.advantage, kind: roll.rollKind, dice: roll.dice, faces: roll.faces ?? 20, critOn: roll.critOn ?? null, fumbleOn: roll.fumbleOn ?? null, roller: roll.roller ?? null })];
+  const options = { advantage: roll.advantage, kind: roll.rollKind, dice: roll.dice, faces: roll.faces ?? 20, critOn: roll.critOn ?? null, fumbleOn: roll.fumbleOn ?? null, roller: roll.roller ?? null };
+  // (Against the other's roll: each face of its die alike.)
+  let dist = roll.opposed ? opposedDistribution(run.prep.rules, roll.mod, roll.opposed, options, { save: roll.rollKind === "save" })
+    : [...degreeDistribution(run.prep.rules, roll.mod, roll.dc, options)];
   // (A playstyle's taunt that gets through still needs its luck.)
   if ( roll.kind === "goad" ) {
     const p = roll.luck / 100;

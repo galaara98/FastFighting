@@ -9,6 +9,7 @@ import { createRng, deriveSeed, randomSeed } from "./rng.js";
 import { sampleDamage, samplePart, meanPart, part, addTo } from "./dice.js";
 import { diceAt, tableRoll, recordingRng, rollsWaiting, markRerolled, pendingRolls, markShown } from "./table-rolls.js";
 import { rollCheck, regrade } from "./probability.js";
+import { rollOpposed, saveDcNow } from "./behavior/opposed.js";
 import { costOf, mainPool } from "./turn.js";
 import {
   prepareBattle, createRun, isStanding, isUp, enemiesOf, alliesOf, areEnemies, liveTier, liveTrait, currentAc,
@@ -940,13 +941,15 @@ function saveRider(run, u, action, target, effect) {
   // (Its own kinds, a poison's, a disease's (API 29): one immune to any of them is spared it, the save and all.)
   if ( effect.traits?.length && isImmune(run, target, { traits: effect.traits }) ) return;
   const harmful = (effect.damage ?? []).reduce((s, p) => s + Math.max(0, meanPart(p)), 0);
-  const { roll, mod } = rollSave(run, target, effect.save.type, effect.save.dc, { stakes: saveStakes(target, harmful, !!effect.conditions), label: effect.label || action.name, magical: isMagical(action), from: u, action });
+  // (Against u's own roll, where the save is opposed: API 43, behavior/opposed.js.)
+  const dc = saveDcNow(run, effect.save, u, target, effect.label || action.name);
+  const { roll, mod } = rollSave(run, target, effect.save.type, dc, { stakes: saveStakes(target, harmful, !!effect.conditions), label: effect.label || action.name, magical: isMagical(action), from: u, action });
   const mult = effect.damage?.length ? saveMultiplier(rules, roll.degree, effect.save) : 0;
   const hit = mult > 0 ? rollHit(run, u, action, target, effect.damage, mult, false) : null;
   const dealt = hit ? appliedLive(run, u, target, hit, hit.total, mult) : 0;
   const entry = log(run, target, {
     type: "riderSave", name: effect.label || action.name, by: u.spec.name, saveType: effect.save.type, natural: roll.natural, mod, total: roll.total,
-    dc: effect.save.dc, degree: roll.degree, damage: dealt, controls: !!effect.conditions
+    dc, degree: roll.degree, damage: dealt, controls: !!effect.conditions
   });
   hit?.apply(dealt, entry);
   // (Failed, and it kills outright (API 29): a poison's "or death", as a crit row that slays.)
@@ -1484,9 +1487,10 @@ function strikeTarget(run, u, action, target, attacksMade, ranged, logging) {
 
     if ( action.kind === "save" && action.save ) {
       const extra = bonusDamageParts(run, u, action, target, { commit: true });
-      const { roll, mod } = rollSave(run, target, action.save.type, action.save.dc, { stakes: saveStakes(target, meanDamageVs(run, action, target).normal, !!action.effects?.length), label: action.name, magical: isMagical(action), from: u, action });
+      const dc = saveDcNow(run, action.save, u, target, action.name);
+      const { roll, mod } = rollSave(run, target, action.save.type, dc, { stakes: saveStakes(target, meanDamageVs(run, action, target).normal, !!action.effects?.length), label: action.name, magical: isMagical(action), from: u, action });
       const mult = saveMultiplierFor(rules, roll.degree, action.save, target);
-      const data = !logging ? null : { type: "save", ...common, saveType: action.save.type, natural: roll.natural, mod: mod + (roll.die ?? 0), total: roll.total, dc: action.save.dc, degree: roll.degree, margin: roll.total - action.save.dc, note: roll.note ?? null, faces: roll.faces ?? null, ...(roll.said?.data?.luck ? { luck: roll.said.data.luck } : {}) };
+      const data = !logging ? null : { type: "save", ...common, saveType: action.save.type, natural: roll.natural, mod: mod + (roll.die ?? 0), total: roll.total, dc, degree: roll.degree, margin: roll.total - dc, note: roll.note ?? null, faces: roll.faces ?? null, ...(roll.said?.data?.luck ? { luck: roll.said.data.luck } : {}) };
       if ( mult > 0 ) {
         // (A live battle's damage the system rolled, once for all: this target's share by its save, applied the system's
         // way, and what it lost by it.)
@@ -1931,8 +1935,11 @@ function applyFumble(run, u, action) {
 function applyRider(run, u, target, rider) {
   let outcome = rider.save ? null : rider.outcome;
   let roll = null;
+  let dc = rider.save?.dc ?? null;
   if ( rider.save && isUp(target) ) {
-    roll = rollSave(run, target, rider.save.type, rider.save.dc, { stakes: 0.6, label: rider.label, action: rider }).roll;
+    // (Against u's own roll, where the save is opposed: API 43, behavior/opposed.js.)
+    dc = saveDcNow(run, rider.save, u, target, rider.label);
+    roll = rollSave(run, target, rider.save.type, dc, { stakes: 0.6, label: rider.label, action: rider }).roll;
     outcome = rider.onSave?.[roll.degree] ?? (roll.degree < 2 ? rider.outcome : null);
   }
   const fake = { id: `rider:${rider.id}`, traits: rider.traits, onSave: outcome ? [outcome] : [] };
@@ -1944,7 +1951,7 @@ function applyRider(run, u, target, rider) {
   }
   if ( run.log ) log(run, u, {
     type: "rider", rider: rider.label, tell: rider.tell ?? null, target: target.spec.name, targetId: target.id, effect: landed ? (outcome.label ?? "") : "",
-    saveType: rider.save?.type ?? null, natural: roll?.natural ?? null, total: roll?.total ?? null, dc: rider.save?.dc ?? null, degree: roll?.degree ?? null, landed
+    saveType: rider.save?.type ?? null, natural: roll?.natural ?? null, total: roll?.total ?? null, dc, degree: roll?.degree ?? null, landed
   });
 }
 
@@ -2283,6 +2290,8 @@ function executeControl(run, u, action, target, attacksMade, common) {
   const released = u.concentration?.actionId === action.id ? [] : beginConcentration(run, u, action);
   if ( released.length ) log(run, u, { type: "concentrationEnd", effects: released, reason: "switch" });
   const r = controlRoll(run, u, target, action, attacksMade);
+  // (Against the other's roll (API 43): the target's, opposing u's check; u's, that the target saves against.)
+  if ( r.opposed ) r.dc = r.kind === "save" ? rollOpposed(run, r.opposed, u, target, { label: action.name, save: true }) : rollOpposed(run, r.opposed, target, u, { label: action.name });
   const dc = r.dc ?? null;
   const roll = r.kind === "auto" ? { natural: null, total: null, degree: 2, mod: null }
     : (() => {

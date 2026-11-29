@@ -50,6 +50,7 @@
  */
 import { STATUS, IGNORE_TROUBLES } from "../../constants.js";
 import { typical, isMagical, liveTrait, canMove, systemRolled } from "../battle-state.js";
+import { opposedOf, rollOpposed } from "./opposed.js";
 import { createRng, deriveSeed } from "../rng.js";
 import { meanPart } from "../dice.js";
 import { rollCheck } from "../probability.js";
@@ -158,7 +159,11 @@ export function holdsOf(run, u) {
  */
 export function tryHold(run, who, hold, { freeing = false, held = null } = {}) {
   const rules = run.prep?.rules ?? {};
-  const own = hold.core ? null : typeof rules.breakFree === "function" ? rules.breakFree(run, who, hold, { freeing, held: held ?? (freeing ? null : who) }) : null;
+  // (Where the holder opposes the try with a roll of its own (API 43, rules.opposed "escape"), the system's own try
+  // need not stand in for it: told so, it may leave it to the core.)
+  const holder = hold.byId && !hold.hazard ? run.byId?.get(hold.byId) ?? null : null;
+  const opposed = holder && !freeing ? opposedOf(run, holder, "escape", who, hold) : null;
+  const own = hold.core ? null : typeof rules.breakFree === "function" ? rules.breakFree(run, who, hold, { freeing, held: held ?? (freeing ? null : who), opposed: !!opposed }) : null;
   if ( own ) return { ...own, success: !!own.success };
   if ( freeing && hold.others === "untie" ) return { success: true };
   // (Cut out, pressed shut: first aid, not an escape. Botched, a parasite's the worse for it.)
@@ -172,10 +177,12 @@ export function tryHold(run, who, hold, { freeing = false, held = null } = {}) {
     return { success, natural: roll.natural, mod, total: roll.total, dc: hold.dc, degree: roll.degree };
   }
   const work = who.spec.escapeWork;
-  if ( Number.isFinite(work?.mod) && Number.isFinite(hold.dc) ) {
-    const rolled = systemRolled(run, who, "check", { dc: hold.dc, target: held, purpose: "escape", skill: work.skill ?? null, label: hold.key });
-    const roll = rollCheck(rules, run.rng, work.mod, hold.dc, { kind: "check", roller: who, faces: work.faces, rolled, what: freeing ? "free" : "escape", target: held && held !== who ? held : null });
-    return { success: roll.degree >= 2, natural: roll.natural, mod: work.mod, total: roll.total, dc: hold.dc, degree: roll.degree };
+  if ( Number.isFinite(work?.mod) && (Number.isFinite(hold.dc) || opposed) ) {
+    // (Against the holder's own roll, where it opposes it: made now.)
+    const dc = opposed ? rollOpposed(run, opposed, holder, who, { label: hold.label ?? hold.key }) : hold.dc;
+    const rolled = systemRolled(run, who, "check", { dc, target: held, purpose: "escape", skill: work.skill ?? null, label: hold.key });
+    const roll = rollCheck(rules, run.rng, work.mod, dc, { kind: "check", roller: who, faces: work.faces, rolled, what: freeing ? "free" : "escape", target: held && held !== who ? held : null });
+    return { success: roll.degree >= 2, natural: roll.natural, mod: work.mod, total: roll.total, dc, degree: roll.degree };
   }
   return { success: run.rng.chance(ESCAPE_CHANCE[hold.key] ?? ESCAPE_CHANCE.other) };
 }
